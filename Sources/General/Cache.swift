@@ -397,18 +397,21 @@ extension Cache {
         }
     }
     
-    func updateFileName(_ oldFileName: String, to newFileName: String) {
-        syncIO {
-            guard let oldfilePath = filePath(fileName: oldFileName) else { return }
-            guard fileManager.fileExists(atPath: oldfilePath) else { return }
-            let newFilePath = self.filePath(fileName: newFileName)!
+    /// 重命名已下载完成的文件
+    ///
+    /// 目标文件名已被其他文件占用时移动会失败，此时两个文件都保持不变并抛出错误，
+    /// 调用方只能在成功后才使用新文件名。旧文件不存在（尚未下载完成）时不做任何事。
+    func updateFileName(_ oldFileName: String, to newFileName: String) throws {
+        guard let oldFilePath = filePath(fileName: oldFileName),
+              let newFilePath = filePath(fileName: newFileName) else { return }
+        try syncIO {
+            guard fileManager.fileExists(atPath: oldFilePath) else { return }
             do {
-                try fileManager.moveItem(atPath: oldfilePath, toPath: newFilePath)
+                try fileManager.moveItem(atPath: oldFilePath, toPath: newFilePath)
             } catch {
-                self.logger?.log(.error(TiercelError.cacheError(reason: .cannotMoveItem(atPath: oldfilePath,
-                                                                                        toPath: newFilePath,
-                                                                                        error: error)),
-                                        message: "update fileName failed"))
+                throw TiercelError.cacheError(reason: .cannotMoveItem(atPath: oldFilePath,
+                                                                      toPath: newFilePath,
+                                                                      error: error))
             }
         }
     }

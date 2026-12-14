@@ -330,7 +330,11 @@ extension SessionManager {
             syncOnOperationQueue {
                 task = fetchTask(validURL)
                 if let task = task {
-                    task.update(headers, newFileName: fileName)
+                    do {
+                        try task.update(headers, newFileName: fileName)
+                    } catch {
+                        log(.error(error, message: "update fileName failed, keep fileName: \(task.fileName)"))
+                    }
                 } else {
                     task = DownloadTask(validURL,
                                         headers: headers,
@@ -397,7 +401,11 @@ extension SessionManager {
                 var task: DownloadTask!
                 task = fetchTask(validURL)
                 if let task = task {
-                    task.update(headers, newFileName: fileName)
+                    do {
+                        try task.update(headers, newFileName: fileName)
+                    } catch {
+                        log(.error(error, message: "update fileName failed, keep fileName: \(task.fileName)"))
+                    }
                 } else {
                     task = DownloadTask(validURL,
                                         headers: headers,

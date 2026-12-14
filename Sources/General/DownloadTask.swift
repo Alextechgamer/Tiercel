@@ -362,21 +362,23 @@ extension DownloadTask {
     }
     
     
-    func update(_ newHeaders: [String: String]? = nil, newFileName: String? = nil) {
+    /// 更新 headers 和文件名
+    ///
+    /// 先重命名已下载的文件，成功后才发布新文件名；重命名失败时保留旧文件名并抛出错误，
+    /// 避免任务指向另一个任务的文件。
+    func update(_ newHeaders: [String: String]? = nil, newFileName: String? = nil) throws {
         let oldFileName = mutableState.write { state -> String? in
             state.headers = newHeaders
             if let newFileName = newFileName,
                 !newFileName.isEmpty,
                 state.fileName != newFileName {
-                let oldFileName = state.fileName
-                state.fileName = newFileName
-                return oldFileName
+                return state.fileName
             }
             return nil
         }
-        if let oldFileName = oldFileName, let newFileName = newFileName {
-            cache.updateFileName(oldFileName, to: newFileName)
-        }
+        guard let oldFileName = oldFileName, let newFileName = newFileName else { return }
+        try cache.updateFileName(oldFileName, to: newFileName)
+        mutableState.write { $0.fileName = newFileName }
     }
     
     private func validateFile() {

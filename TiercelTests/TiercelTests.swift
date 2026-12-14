@@ -897,4 +897,43 @@ class TiercelTests: XCTestCase {
         XCTAssertNotNil(manager.fetchTask(url))
     }
 
+    // MARK: - rename
+
+    func testRenameToOccupiedFileNameKeepsOldNameAndOtherFile() throws {
+        let (firstTask, cache, queue) = makeTask()
+        let secondTask = DownloadTask(URL(string: "https://example.com/another-file")!,
+                                      cache: cache,
+                                      operationQueue: queue)
+        let firstPath = firstTask.filePath
+        let secondPath = secondTask.filePath
+        try Data("first".utf8).write(to: URL(fileURLWithPath: firstPath))
+        try Data("second".utf8).write(to: URL(fileURLWithPath: secondPath))
+        let originalFileName = firstTask.fileName
+
+        XCTAssertThrowsError(try firstTask.update(newFileName: secondTask.fileName))
+
+        XCTAssertEqual(firstTask.fileName, originalFileName)
+        XCTAssertEqual(firstTask.filePath, firstPath)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: firstPath)), Data("first".utf8))
+
+        queue.sync {
+            firstTask.remove(completely: true, onMainQueue: false)
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstPath))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: secondPath)), Data("second".utf8))
+    }
+
+    func testRenameMovesCompletedFileAndPublishesNewName() throws {
+        let (task, cache, _) = makeTask()
+        let oldPath = task.filePath
+        try Data("completed".utf8).write(to: URL(fileURLWithPath: oldPath))
+
+        try task.update(newFileName: "renamed.bin")
+
+        XCTAssertEqual(task.fileName, "renamed.bin")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldPath))
+        XCTAssertTrue(cache.fileExists(fileName: "renamed.bin"))
+    }
+
 }
