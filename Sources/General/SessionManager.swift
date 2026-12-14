@@ -70,6 +70,10 @@ public class SessionManager {
     /// total cancel/remove operation is still walking its task snapshot.
     private var isPerformingTotalTaskControl = false
 
+    /// 启动时持久化的任务列表是否完整读取。不完整时无法区分孤儿传输与列表中丢失的任务，
+    /// 对账时保留未匹配的系统传输，而不是取消它们
+    private var isTaskInventoryComplete = true
+
     public var configuration: SessionConfiguration {
         get { mutableState.read { $0.configuration } }
         set {
@@ -222,7 +226,9 @@ public class SessionManager {
         operationQueue.setSpecific(key: operationQueueKey, value: operationQueueID)
         self.cache = cache ?? Cache(identifier)
         self.cache.logger = logger
-        self.cache.retrieveAllTasks(with: operationQueue)
+        let taskInventory = self.cache.retrieveTaskInventory(with: operationQueue)
+        isTaskInventoryComplete = taskInventory.isComplete
+        taskInventory.tasks
             .filter { $0.status != .canceled && $0.status != .removed }
             .forEach { maintainTasks(with: .append($0)) }
         log(.sessionManager(self, message: "retrieveTasks"))
@@ -768,9 +774,12 @@ extension SessionManager {
             guard downloadTask.state == .running || downloadTask.state == .suspended else { continue }
 
             // 找不到缓存逻辑任务的活跃 transfer 属于真正的孤儿任务，需要主动终止。
+            // 任务列表读取不完整时，未匹配的 transfer 可能属于丢失的任务，保持原样不取消。
             guard let currentURL = downloadTask.currentRequest?.url ?? downloadTask.originalRequest?.url,
                   let task = mapTask(currentURL) else {
-                discardTransfer(downloadTask)
+                if isTaskInventoryComplete {
+                    discardTransfer(downloadTask)
+                }
                 continue
             }
 

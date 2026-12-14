@@ -829,4 +829,72 @@ class TiercelTests: XCTestCase {
         XCTAssertFalse(try cache.retrieveTmpFile(""))
     }
 
+    // MARK: - task list persistence
+
+    func testDamagedTaskListRecoversFromLastGoodSnapshot() throws {
+        let (firstTask, cache, queue) = makeTask()
+        let secondTask = DownloadTask(URL(string: "https://example.com/another-file")!,
+                                      cache: cache,
+                                      operationQueue: queue)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        try encoder.encode([firstTask, secondTask]).write(to: URL(fileURLWithPath: cache.tasksBackupPlistPath))
+        // 模拟写入被中断的主文件
+        try Data("bplist00-interrupted".utf8).write(to: URL(fileURLWithPath: cache.tasksPlistPath))
+
+        let inventory = cache.retrieveTaskInventory(with: queue)
+
+        XCTAssertTrue(inventory.isComplete)
+        XCTAssertEqual(inventory.tasks.map { $0.url.absoluteString },
+                       [firstTask.url.absoluteString, secondTask.url.absoluteString])
+    }
+
+    func testUnreadableTaskListIsReportedAsIncomplete() throws {
+        let (_, cache, queue) = makeTask()
+        try Data("bplist00-interrupted".utf8).write(to: URL(fileURLWithPath: cache.tasksPlistPath))
+
+        let inventory = cache.retrieveTaskInventory(with: queue)
+
+        XCTAssertTrue(inventory.tasks.isEmpty)
+        XCTAssertFalse(inventory.isComplete)
+        XCTAssertTrue(cache.retrieveAllTasks(with: queue).isEmpty)
+    }
+
+    func testStoreTasksWritesReadableListAndSnapshot() throws {
+        let (task, cache, queue) = makeTask()
+        let backupPath = cache.tasksBackupPlistPath
+        let stored = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            FileManager.default.fileExists(atPath: backupPath)
+        }, object: nil)
+
+        cache.storeTasks([task])
+        wait(for: [stored], timeout: 5)
+
+        let inventory = cache.retrieveTaskInventory(with: queue)
+        XCTAssertTrue(inventory.isComplete)
+        XCTAssertEqual(inventory.tasks.map { $0.url.absoluteString }, [task.url.absoluteString])
+        try FileManager.default.removeItem(atPath: cache.tasksPlistPath)
+        try FileManager.default.moveItem(atPath: backupPath, toPath: cache.tasksPlistPath)
+        XCTAssertEqual(cache.retrieveAllTasks(with: queue).map { $0.url.absoluteString },
+                       [task.url.absoluteString])
+    }
+
+    func testManagerRestoresTasksFromSnapshotWhenTaskListIsDamaged() throws {
+        let identifier = "TiercelTests.\(UUID().uuidString)"
+        let root = (NSTemporaryDirectory() as NSString).appendingPathComponent(identifier)
+        let cache = Cache(identifier, downloadPath: root)
+        let url = URL(string: "https://example.com/persisted")!
+        let persisted = DownloadTask(url, cache: cache, operationQueue: DispatchQueue(label: "\(identifier).seed"))
+        persisted.mutableState.write { $0.status = .suspended }
+        try PropertyListEncoder().encode([persisted]).write(to: URL(fileURLWithPath: cache.tasksBackupPlistPath))
+        try Data("bplist00-interrupted".utf8).write(to: URL(fileURLWithPath: cache.tasksPlistPath))
+
+        let manager = SessionManager(identifier,
+                                     configuration: SessionConfiguration(),
+                                     cache: cache,
+                                     operationQueue: DispatchQueue(label: identifier))
+
+        XCTAssertNotNil(manager.fetchTask(url))
+    }
+
 }

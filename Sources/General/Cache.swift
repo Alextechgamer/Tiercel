@@ -204,43 +204,82 @@ extension Cache {
 
 // MARK: - retrieve
 extension Cache {
+    /// 持久化任务列表的读取结果
+    struct TaskInventory {
+        let tasks: [DownloadTask]
+        /// false 表示任务列表文件无法完整读取（文件损坏且没有可用快照，或有条目被跳过），
+        /// 调用方不应据此把未匹配的系统传输当作孤儿取消
+        let isComplete: Bool
+    }
+    
+    var tasksPlistPath: String {
+        (downloadPath as NSString).appendingPathComponent("\(identifier)_Tasks.plist")
+    }
+    
+    /// 最近一次成功写入的任务列表快照，主文件无法读取时用于恢复
+    var tasksBackupPlistPath: String {
+        (downloadPath as NSString).appendingPathComponent("\(identifier)_Tasks.backup.plist")
+    }
+    
     func retrieveAllTasks(with operationQueue: DispatchQueue) -> [DownloadTask] {
+        return retrieveTaskInventory(with: operationQueue).tasks
+    }
+    
+    func retrieveTaskInventory(with operationQueue: DispatchQueue) -> TaskInventory {
         return syncIO {
-            let path = (downloadPath as NSString).appendingPathComponent("\(identifier)_Tasks.plist")
-            if fileManager.fileExists(atPath: path) {
-                do {
-                    let url = URL(fileURLWithPath: path)
-                    let data = try Data(contentsOf: url)
-                    let decoder = PropertyListDecoder()
-                    decoder.userInfo[.cache] = self
-                    decoder.userInfo[.operationQueue] = operationQueue
-                    // 逐条解码：单个损坏条目只被跳过，不拖垮整个任务列表
-                    let items = try PropertyListSerialization.propertyList(from: data,
-                                                                           options: [],
-                                                                           format: nil) as? [[String: Any]]
-                    guard let items = items else { return [DownloadTask]() }
-                    return items.compactMap { item in
-                        guard let itemData = try? PropertyListSerialization.data(fromPropertyList: item,
-                                                                                 format: .binary,
-                                                                                 options: 0),
-                              let task = try? decoder.decode(DownloadTask.self, from: itemData) else {
-                            let urlDescription = (item["url"] as? [String: Any])?["relative"] ?? "unknown"
-                            logger?.log(.error(TiercelError.cacheError(reason: .cannotRetrieveAllTasks(path: path,
-                                                                                                      error: TiercelError.unknown)),
-                                               message: "skip corrupted task entry, url: \(urlDescription)"))
-                            return nil
-                        }
-                        return task
-                    }
-                } catch {
-                    logger?.log(.error(TiercelError.cacheError(reason: .cannotRetrieveAllTasks(path: path, error: error)),
-                                       message: "retrieve all tasks failed"))
-                    return [DownloadTask]()
-                }
-            } else {
-                return  [DownloadTask]()
+            let path = tasksPlistPath
+            guard fileManager.fileExists(atPath: path) else {
+                return TaskInventory(tasks: [DownloadTask](), isComplete: true)
             }
+            do {
+                return try decodeTasks(atPath: path, operationQueue: operationQueue)
+            } catch {
+                logger?.log(.error(TiercelError.cacheError(reason: .cannotRetrieveAllTasks(path: path, error: error)),
+                                   message: "retrieve all tasks failed"))
+            }
+            let backupPath = tasksBackupPlistPath
+            if fileManager.fileExists(atPath: backupPath) {
+                do {
+                    return try decodeTasks(atPath: backupPath, operationQueue: operationQueue)
+                } catch {
+                    logger?.log(.error(TiercelError.cacheError(reason: .cannotRetrieveAllTasks(path: backupPath,
+                                                                                              error: error)),
+                                       message: "retrieve tasks backup failed"))
+                }
+            }
+            return TaskInventory(tasks: [DownloadTask](), isComplete: false)
         }
+    }
+    
+    private func decodeTasks(atPath path: String, operationQueue: DispatchQueue) throws -> TaskInventory {
+        let url = URL(fileURLWithPath: path)
+        let data = try Data(contentsOf: url)
+        let decoder = PropertyListDecoder()
+        decoder.userInfo[.cache] = self
+        decoder.userInfo[.operationQueue] = operationQueue
+        // 逐条解码：单个损坏条目只被跳过，不拖垮整个任务列表
+        let propertyList = try PropertyListSerialization.propertyList(from: data,
+                                                                      options: [],
+                                                                      format: nil)
+        guard let items = propertyList as? [[String: Any]] else {
+            throw TiercelError.cacheError(reason: .readDataFailed(path: path))
+        }
+        var isComplete = true
+        let tasks = items.compactMap { item -> DownloadTask? in
+            guard let itemData = try? PropertyListSerialization.data(fromPropertyList: item,
+                                                                     format: .binary,
+                                                                     options: 0),
+                  let task = try? decoder.decode(DownloadTask.self, from: itemData) else {
+                isComplete = false
+                let urlDescription = (item["url"] as? [String: Any])?["relative"] ?? "unknown"
+                logger?.log(.error(TiercelError.cacheError(reason: .cannotRetrieveAllTasks(path: path,
+                                                                                          error: TiercelError.unknown)),
+                                   message: "skip corrupted task entry, url: \(urlDescription)"))
+                return nil
+            }
+            return task
+        }
+        return TaskInventory(tasks: tasks, isComplete: isComplete)
     }
     
     /// 把备份的临时文件恢复到系统临时目录，供 resumeData 续传使用
@@ -295,11 +334,14 @@ extension Cache {
 extension Cache {
     func storeTasks(_ tasks: [DownloadTask]) {
         debouncer.execute(on: ioQueue) {
-            var path = (self.downloadPath as NSString).appendingPathComponent("\(self.identifier)_Tasks.plist")
+            var path = self.tasksPlistPath
             do {
                 let data = try self.encoder.encode(tasks)
-                let url = URL(fileURLWithPath: path)
-                try data.write(to: url)
+                // 原子替换：写入被中断时，磁盘上仍是完整的旧列表
+                try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+                // 同步保存最近一次成功写入的快照，主文件损坏时用于恢复
+                path = self.tasksBackupPlistPath
+                try data.write(to: URL(fileURLWithPath: path), options: .atomic)
             } catch {
                 self.logger?.log(.error(TiercelError.cacheError(reason: .cannotEncodeTasks(path: path,
                                                                                            error: error)),
