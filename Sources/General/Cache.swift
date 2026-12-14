@@ -204,47 +204,90 @@ extension Cache {
 
 // MARK: - retrieve
 extension Cache {
+    /// 持久化任务列表的读取结果
+    struct TaskInventory {
+        let tasks: [DownloadTask]
+        /// false 表示任务列表文件无法完整读取（文件损坏且没有可用快照，或有条目被跳过），
+        /// 调用方不应据此把未匹配的系统传输当作孤儿取消
+        let isComplete: Bool
+    }
+    
+    var tasksPlistPath: String {
+        (downloadPath as NSString).appendingPathComponent("\(identifier)_Tasks.plist")
+    }
+    
+    /// 最近一次成功写入的任务列表快照，主文件无法读取时用于恢复
+    var tasksBackupPlistPath: String {
+        (downloadPath as NSString).appendingPathComponent("\(identifier)_Tasks.backup.plist")
+    }
+    
     func retrieveAllTasks(with operationQueue: DispatchQueue) -> [DownloadTask] {
+        return retrieveTaskInventory(with: operationQueue).tasks
+    }
+    
+    func retrieveTaskInventory(with operationQueue: DispatchQueue) -> TaskInventory {
         return syncIO {
-            let path = (downloadPath as NSString).appendingPathComponent("\(identifier)_Tasks.plist")
-            if fileManager.fileExists(atPath: path) {
-                do {
-                    let url = URL(fileURLWithPath: path)
-                    let data = try Data(contentsOf: url)
-                    let decoder = PropertyListDecoder()
-                    decoder.userInfo[.cache] = self
-                    decoder.userInfo[.operationQueue] = operationQueue
-                    // 逐条解码：单个损坏条目只被跳过，不拖垮整个任务列表
-                    let items = try PropertyListSerialization.propertyList(from: data,
-                                                                           options: [],
-                                                                           format: nil) as? [[String: Any]]
-                    guard let items = items else { return [DownloadTask]() }
-                    return items.compactMap { item in
-                        guard let itemData = try? PropertyListSerialization.data(fromPropertyList: item,
-                                                                                 format: .binary,
-                                                                                 options: 0),
-                              let task = try? decoder.decode(DownloadTask.self, from: itemData) else {
-                            let urlDescription = (item["url"] as? [String: Any])?["relative"] ?? "unknown"
-                            logger?.log(.error(TiercelError.cacheError(reason: .cannotRetrieveAllTasks(path: path,
-                                                                                                      error: TiercelError.unknown)),
-                                               message: "skip corrupted task entry, url: \(urlDescription)"))
-                            return nil
-                        }
-                        return task
-                    }
-                } catch {
-                    logger?.log(.error(TiercelError.cacheError(reason: .cannotRetrieveAllTasks(path: path, error: error)),
-                                       message: "retrieve all tasks failed"))
-                    return [DownloadTask]()
-                }
-            } else {
-                return  [DownloadTask]()
+            let path = tasksPlistPath
+            guard fileManager.fileExists(atPath: path) else {
+                return TaskInventory(tasks: [DownloadTask](), isComplete: true)
             }
+            do {
+                return try decodeTasks(atPath: path, operationQueue: operationQueue)
+            } catch {
+                logger?.log(.error(TiercelError.cacheError(reason: .cannotRetrieveAllTasks(path: path, error: error)),
+                                   message: "retrieve all tasks failed"))
+            }
+            let backupPath = tasksBackupPlistPath
+            if fileManager.fileExists(atPath: backupPath) {
+                do {
+                    return try decodeTasks(atPath: backupPath, operationQueue: operationQueue)
+                } catch {
+                    logger?.log(.error(TiercelError.cacheError(reason: .cannotRetrieveAllTasks(path: backupPath,
+                                                                                              error: error)),
+                                       message: "retrieve tasks backup failed"))
+                }
+            }
+            return TaskInventory(tasks: [DownloadTask](), isComplete: false)
         }
     }
     
-    func retrieveTmpFile(_ tmpFileName: String) -> Bool {
-        return syncIO {
+    private func decodeTasks(atPath path: String, operationQueue: DispatchQueue) throws -> TaskInventory {
+        let url = URL(fileURLWithPath: path)
+        let data = try Data(contentsOf: url)
+        let decoder = PropertyListDecoder()
+        decoder.userInfo[.cache] = self
+        decoder.userInfo[.operationQueue] = operationQueue
+        // 逐条解码：单个损坏条目只被跳过，不拖垮整个任务列表
+        let propertyList = try PropertyListSerialization.propertyList(from: data,
+                                                                      options: [],
+                                                                      format: nil)
+        guard let items = propertyList as? [[String: Any]] else {
+            throw TiercelError.cacheError(reason: .readDataFailed(path: path))
+        }
+        var isComplete = true
+        let tasks = items.compactMap { item -> DownloadTask? in
+            guard let itemData = try? PropertyListSerialization.data(fromPropertyList: item,
+                                                                     format: .binary,
+                                                                     options: 0),
+                  let task = try? decoder.decode(DownloadTask.self, from: itemData) else {
+                isComplete = false
+                let urlDescription = (item["url"] as? [String: Any])?["relative"] ?? "unknown"
+                logger?.log(.error(TiercelError.cacheError(reason: .cannotRetrieveAllTasks(path: path,
+                                                                                          error: TiercelError.unknown)),
+                                   message: "skip corrupted task entry, url: \(urlDescription)"))
+                return nil
+            }
+            return task
+        }
+        return TaskInventory(tasks: tasks, isComplete: isComplete)
+    }
+    
+    /// 把备份的临时文件恢复到系统临时目录，供 resumeData 续传使用
+    ///
+    /// - Returns: 系统临时目录中存在可用的临时文件时返回 true；备份和原文件都不存在时返回 false
+    /// - Throws: 备份存在但无法移动到系统临时目录时抛出，此时备份保持原样，可稍后重试
+    func retrieveTmpFile(_ tmpFileName: String) throws -> Bool {
+        return try syncIO {
             guard !tmpFileName.isEmpty else { return false }
             let backupFilePath = (downloadTmpPath as NSString).appendingPathComponent(tmpFileName)
             let originFilePath = (NSTemporaryDirectory() as NSString).appendingPathComponent(tmpFileName)
@@ -253,26 +296,34 @@ extension Cache {
             guard backupFileExists || originFileExists else { return false }
             
             if originFileExists {
-                do {
-                    try fileManager.removeItem(atPath: backupFilePath)
-                } catch {
-                    logger?.log(.error(TiercelError.cacheError(reason: .cannotRemoveItem(path: backupFilePath,
-                                                                                         error: error)),
-                                       message: "retrieve tmpFile failed"))
+                if backupFileExists {
+                    do {
+                        try fileManager.removeItem(atPath: backupFilePath)
+                    } catch {
+                        logger?.log(.error(TiercelError.cacheError(reason: .cannotRemoveItem(path: backupFilePath,
+                                                                                             error: error)),
+                                           message: "retrieve tmpFile failed"))
+                    }
                 }
-            } else {
-                do {
-                    try fileManager.moveItem(atPath: backupFilePath, toPath: originFilePath)
-                } catch {
-                    logger?.log(.error(TiercelError.cacheError(reason: .cannotMoveItem(atPath: backupFilePath,
-                                                                                       toPath: originFilePath,
-                                                                                       error: error)),
-                                       message: "retrieve tmpFile failed"))
-                }
+                return true
+            }
+            
+            do {
+                try fileManager.moveItem(atPath: backupFilePath, toPath: originFilePath)
+            } catch {
+                let retrieveError = TiercelError.cacheError(reason: .cannotMoveItem(atPath: backupFilePath,
+                                                                                    toPath: originFilePath,
+                                                                                    error: error))
+                logger?.log(.error(retrieveError, message: "retrieve tmpFile failed"))
+                throw retrieveError
+            }
+            guard fileManager.fileExists(atPath: originFilePath) else {
+                let retrieveError = TiercelError.cacheError(reason: .fileDoesnotExist(path: originFilePath))
+                logger?.log(.error(retrieveError, message: "retrieve tmpFile failed"))
+                throw retrieveError
             }
             return true
         }
-        
     }
     
     
@@ -283,11 +334,14 @@ extension Cache {
 extension Cache {
     func storeTasks(_ tasks: [DownloadTask]) {
         debouncer.execute(on: ioQueue) {
-            var path = (self.downloadPath as NSString).appendingPathComponent("\(self.identifier)_Tasks.plist")
+            var path = self.tasksPlistPath
             do {
                 let data = try self.encoder.encode(tasks)
-                let url = URL(fileURLWithPath: path)
-                try data.write(to: url)
+                // 原子替换：写入被中断时，磁盘上仍是完整的旧列表
+                try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+                // 同步保存最近一次成功写入的快照，主文件损坏时用于恢复
+                path = self.tasksBackupPlistPath
+                try data.write(to: URL(fileURLWithPath: path), options: .atomic)
             } catch {
                 self.logger?.log(.error(TiercelError.cacheError(reason: .cannotEncodeTasks(path: path,
                                                                                            error: error)),
@@ -298,16 +352,21 @@ extension Cache {
         }
     }
     
-    func storeFile(at srcURL: URL, to dstURL: URL) {
-        syncIO {
-            do {
+    /// 把下载完成的文件移动到目标位置
+    ///
+    /// 目标位置已存在文件时移动会失败，已有文件保持不变；失败会抛出给调用方，
+    /// 调用方据此决定任务不能被视为成功。
+    func storeFile(at srcURL: URL, to dstURL: URL) throws {
+        do {
+            try syncIO {
                 try fileManager.moveItem(at: srcURL, to: dstURL)
-            } catch {
-                self.logger?.log(.error(TiercelError.cacheError(reason: .cannotMoveItem(atPath: srcURL.absoluteString,
-                                                                                        toPath: dstURL.absoluteString,
-                                                                                        error: error)),
-                                        message: "store file failed"))
             }
+        } catch {
+            let storeError = TiercelError.cacheError(reason: .cannotMoveItem(atPath: srcURL.absoluteString,
+                                                                             toPath: dstURL.absoluteString,
+                                                                             error: error))
+            logger?.log(.error(storeError, message: "store file failed"))
+            throw storeError
         }
     }
     
@@ -338,18 +397,21 @@ extension Cache {
         }
     }
     
-    func updateFileName(_ oldFileName: String, to newFileName: String) {
-        syncIO {
-            guard let oldfilePath = filePath(fileName: oldFileName) else { return }
-            guard fileManager.fileExists(atPath: oldfilePath) else { return }
-            let newFilePath = self.filePath(fileName: newFileName)!
+    /// 重命名已下载完成的文件
+    ///
+    /// 目标文件名已被其他文件占用时移动会失败，此时两个文件都保持不变并抛出错误，
+    /// 调用方只能在成功后才使用新文件名。旧文件不存在（尚未下载完成）时不做任何事。
+    func updateFileName(_ oldFileName: String, to newFileName: String) throws {
+        guard let oldFilePath = filePath(fileName: oldFileName),
+              let newFilePath = filePath(fileName: newFileName) else { return }
+        try syncIO {
+            guard fileManager.fileExists(atPath: oldFilePath) else { return }
             do {
-                try fileManager.moveItem(atPath: oldfilePath, toPath: newFilePath)
+                try fileManager.moveItem(atPath: oldFilePath, toPath: newFilePath)
             } catch {
-                self.logger?.log(.error(TiercelError.cacheError(reason: .cannotMoveItem(atPath: oldfilePath,
-                                                                                        toPath: newFilePath,
-                                                                                        error: error)),
-                                        message: "update fileName failed"))
+                throw TiercelError.cacheError(reason: .cannotMoveItem(atPath: oldFilePath,
+                                                                      toPath: newFilePath,
+                                                                      error: error))
             }
         }
     }

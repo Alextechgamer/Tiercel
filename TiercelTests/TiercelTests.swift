@@ -588,4 +588,352 @@ class TiercelTests: XCTestCase {
         XCTAssertEqual(restoredTasks.first?.url.absoluteString, secondTask.url.absoluteString)
     }
 
+    // MARK: - checksum
+
+    private func makePatternData(count: Int) -> Data {
+        return Data((0..<count).map { UInt8($0 % 251) })
+    }
+
+    func testInMemoryHashesMatchKnownVectors() {
+        XCTAssertEqual("abc".tr.md5, "900150983cd24fb0d6963f7d28e17f72")
+        XCTAssertEqual("abc".tr.sha1, "a9993e364706816aba3e25717850c26c9cd0d89d")
+        XCTAssertEqual("abc".tr.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        XCTAssertEqual("abc".tr.sha512,
+                       "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+        XCTAssertEqual(Data().tr.md5, "d41d8cd98f00b204e9800998ecf8427e")
+        XCTAssertEqual(Data().tr.sha256, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    }
+
+    func testFileChecksumStreamsChunksForEveryAlgorithm() throws {
+        let url = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent(UUID().uuidString))
+        try makePatternData(count: 100_003).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        // 期望值由独立实现（Python hashlib）对同一字节序列计算得出
+        let expected: [(FileChecksumHelper.VerificationType, String)] = [
+            (.md5, "2e7df8ce2c03b3b052faa1e3bb809159"),
+            (.sha1, "6f0200be609eb1859ce568a4ba3ebe5b043d4a63"),
+            (.sha256, "635e9a7d2f64ce04a46b1503cbe287b8721795f215f4b8cf24b256908acaab1a"),
+            (.sha512, "bf6d83951dc81acea9c115306ac2f7179e94fb48765bdd4e0d1fdf13d4623a688a7d4a0141ca62cfdd13002e1cc8949a20ea410885fe6ffd43844830c49abee9")
+        ]
+
+        for (type, hash) in expected {
+            for chunkSize in [7, 4096, FileChecksumHelper.defaultChunkSize] {
+                XCTAssertEqual(try FileChecksumHelper.checksum(ofFileAt: url, type: type, chunkSize: chunkSize), hash)
+            }
+        }
+
+        let validation = expectation(description: "file validation")
+        FileChecksumHelper.validateFile(url.path,
+                                        code: "2E7DF8CE2C03B3B052FAA1E3BB809159",
+                                        type: .md5) { result in
+            if case .success(true) = result {
+                validation.fulfill()
+            }
+        }
+        wait(for: [validation], timeout: 5)
+    }
+
+    /// 校验 4 GiB 附近的大文件不会因 CC_LONG 溢出而崩溃。
+    /// 需要约 12 GiB 的读取量，默认跳过；设置环境变量 TIERCEL_LARGE_FILE_TESTS=1 后运行。
+    func testFileChecksumAroundFourGiB() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TIERCEL_LARGE_FILE_TESTS"] == "1",
+                          "Set TIERCEL_LARGE_FILE_TESTS=1 to hash sparse files around 4 GiB")
+        let fourGiB: UInt64 = 1 << 32
+        // 全零文件的 SHA-256，期望值由 Python hashlib 独立计算
+        let expected: [(UInt64, String)] = [
+            (fourGiB - 1, "318eea1453f3a536e42d9637db593982c5c297220b2019bd4b7ad08e88d91e4b"),
+            (fourGiB, "8479e43911dc45e89f934fe48d01297e16f51d17aa561d4d1c216b1ae0fcddca"),
+            (fourGiB + 1, "fbb82f7b353676bb562eb82157fcf0ea42c36492ca13ee56dbf82c08b6802c5c")
+        ]
+
+        for (size, hash) in expected {
+            let path = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString)
+            XCTAssertTrue(FileManager.default.createFile(atPath: path, contents: nil))
+            defer { try? FileManager.default.removeItem(atPath: path) }
+            let handle = try XCTUnwrap(FileHandle(forWritingAtPath: path))
+            handle.truncateFile(atOffset: size)
+            handle.closeFile()
+
+            XCTAssertEqual(try FileChecksumHelper.checksum(ofFileAt: URL(fileURLWithPath: path), type: .sha256), hash)
+        }
+    }
+
+    // MARK: - file persistence
+
+    func testFailedFileStoreReportsFailureAndKeepsExistingFile() throws {
+        let (task, cache, queue) = makeTask()
+        let sessionTask = NilRequestDownloadTask()
+        var successCount = 0
+        var failureCount = 0
+        task.success(onMainQueue: false) { _ in successCount += 1 }
+        task.failure(onMainQueue: false) { _ in failureCount += 1 }
+
+        queue.sync {
+            task.restoreRunningStatus(with: sessionTask)
+        }
+        // 传输开始后，目标位置被另一个文件占用
+        let existingPath = try XCTUnwrap(cache.filePath(fileName: task.fileName))
+        try Data("existing".utf8).write(to: URL(fileURLWithPath: existingPath))
+        let location = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent(UUID().uuidString))
+        try Data("downloaded".utf8).write(to: location)
+        defer { try? FileManager.default.removeItem(at: location) }
+
+        queue.sync {
+            task.didFinishDownloading(task: sessionTask, to: location)
+            task.didComplete(task: sessionTask, error: nil)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: existingPath)), Data("existing".utf8))
+        XCTAssertEqual(task.status, .failed)
+        XCTAssertNotNil(task.error)
+        XCTAssertEqual(successCount, 0)
+        XCTAssertEqual(failureCount, 1)
+    }
+
+    func testSuccessfulResponseWithoutStoredFileFails() {
+        let (task, _, queue) = makeTask()
+        let sessionTask = NilRequestDownloadTask()
+        var successCount = 0
+
+        task.success(onMainQueue: false) { _ in successCount += 1 }
+        queue.sync {
+            task.restoreRunningStatus(with: sessionTask)
+            task.didComplete(task: sessionTask, error: nil)
+        }
+
+        XCTAssertEqual(task.status, .failed)
+        XCTAssertEqual(successCount, 0)
+    }
+
+    // MARK: - reentrancy
+
+    func testDownloadFromInlineMultiDownloadHandlerDoesNotDeadlock() throws {
+        let manager = makeManager()
+        let firstURL = URL(string: "https://example.com/first.bin")!
+        let secondURL = URL(string: "https://example.com/second.bin")!
+        // 预置已完成的文件，任务直接走本地文件路径，不会发起真实网络请求
+        for url in [firstURL, secondURL] {
+            let path = try XCTUnwrap(manager.cache.filePath(url: url))
+            try Data("completed".utf8).write(to: URL(fileURLWithPath: path))
+        }
+        var multiDownloadHandlerCount = 0
+        var downloadHandlerCount = 0
+        var nestedTask: DownloadTask?
+
+        let tasks = manager.multiDownload([firstURL], onMainQueue: false) { manager in
+            multiDownloadHandlerCount += 1
+            nestedTask = manager.download(secondURL, onMainQueue: false) { _ in
+                downloadHandlerCount += 1
+            }
+        }
+        manager.operationQueue.sync {}
+
+        XCTAssertEqual(tasks.count, 1)
+        XCTAssertEqual(nestedTask?.url, secondURL)
+        XCTAssertEqual(multiDownloadHandlerCount, 1)
+        XCTAssertEqual(downloadHandlerCount, 1)
+    }
+
+    func testMoveTaskAndSortFromInlineHandlerDoNotDeadlock() throws {
+        let manager = makeManager()
+        let firstURL = URL(string: "https://example.com/a.bin")!
+        let secondURL = URL(string: "https://example.com/b.bin")!
+        for url in [firstURL, secondURL] {
+            let path = try XCTUnwrap(manager.cache.filePath(url: url))
+            try Data("completed".utf8).write(to: URL(fileURLWithPath: path))
+        }
+        var handlerCount = 0
+
+        manager.multiDownload([firstURL, secondURL], onMainQueue: false) { manager in
+            handlerCount += 1
+            manager.moveTask(at: 0, to: 1)
+            manager.tasksSort { $0.url.absoluteString < $1.url.absoluteString }
+        }
+        manager.operationQueue.sync {}
+
+        XCTAssertEqual(handlerCount, 1)
+        XCTAssertEqual(manager.tasks.map { $0.url }, [firstURL, secondURL])
+    }
+
+    // MARK: - resume data restore
+
+    func testFailedBackupRestoreReportsRetryableErrorWithoutStartingTransfer() throws {
+        let (task, cache, queue) = makeTask()
+        let sessionTask = URLSession.shared.downloadTask(with: task.url)
+        let fileManager = FileManager.default
+        let tmpFileName = "TiercelTests-\(UUID().uuidString).tmp"
+        let resumeDictionary: [String: Any] = [
+            "NSURLSessionResumeInfoVersion": 2,
+            "NSURLSessionResumeInfoTempFileName": tmpFileName
+        ]
+        let resumeData = try PropertyListSerialization.data(fromPropertyList: resumeDictionary,
+                                                            format: .xml,
+                                                            options: 0)
+        let originPath = (NSTemporaryDirectory() as NSString).appendingPathComponent(tmpFileName)
+        let backupPath = (cache.downloadTmpPath as NSString).appendingPathComponent(tmpFileName)
+        try Data("partial".utf8).write(to: URL(fileURLWithPath: originPath))
+        defer {
+            try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cache.downloadTmpPath)
+            try? fileManager.removeItem(atPath: originPath)
+            try? fileManager.removeItem(atPath: backupPath)
+        }
+        var failureCount = 0
+        var startHandlerCount = 0
+        task.failure(onMainQueue: false) { _ in failureCount += 1 }
+
+        // 传输中断，resumeData 指向的临时文件被备份
+        let interruption = NSError(domain: NSURLErrorDomain,
+                                   code: NSURLErrorNetworkConnectionLost,
+                                   userInfo: [NSURLSessionDownloadTaskResumeData: resumeData])
+        queue.sync {
+            task.restoreRunningStatus(with: sessionTask)
+            task.didComplete(task: sessionTask, error: interruption)
+        }
+        XCTAssertEqual(task.resumeDataTmpFileName, tmpFileName)
+        XCTAssertTrue(fileManager.fileExists(atPath: backupPath))
+        XCTAssertEqual(failureCount, 1)
+
+        // 只留下备份，并让备份无法移回系统临时目录
+        try fileManager.removeItem(atPath: originPath)
+        try fileManager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: cache.downloadTmpPath)
+        try XCTSkipIf(fileManager.isWritableFile(atPath: cache.downloadTmpPath),
+                      "Directory permissions are not enforced for this user")
+
+        queue.sync {
+            task.mutableState.write {
+                $0.controlExecuter = Executer<DownloadTask>(onMainQueue: false) { _ in startHandlerCount += 1 }
+            }
+            task.start(using: URLSession.shared, immediately: true)
+        }
+
+        XCTAssertEqual(task.status, .failed)
+        XCTAssertTrue(task.error is TiercelError)
+        XCTAssertNil(task.activeSessionTask)
+        XCTAssertEqual(startHandlerCount, 1)
+        XCTAssertEqual(failureCount, 2)
+        XCTAssertEqual(task.resumeDataTmpFileName, tmpFileName)
+        XCTAssertTrue(fileManager.fileExists(atPath: backupPath))
+
+        // 恢复权限后，保留的数据可以再次用于续传
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cache.downloadTmpPath)
+        XCTAssertTrue(try cache.retrieveTmpFile(tmpFileName))
+        XCTAssertTrue(fileManager.fileExists(atPath: originPath))
+    }
+
+    func testRetrieveTmpFileWithoutAnyCopyReturnsFalse() throws {
+        let (_, cache, _) = makeTask()
+
+        XCTAssertFalse(try cache.retrieveTmpFile("TiercelTests-\(UUID().uuidString).tmp"))
+        XCTAssertFalse(try cache.retrieveTmpFile(""))
+    }
+
+    // MARK: - task list persistence
+
+    func testDamagedTaskListRecoversFromLastGoodSnapshot() throws {
+        let (firstTask, cache, queue) = makeTask()
+        let secondTask = DownloadTask(URL(string: "https://example.com/another-file")!,
+                                      cache: cache,
+                                      operationQueue: queue)
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        try encoder.encode([firstTask, secondTask]).write(to: URL(fileURLWithPath: cache.tasksBackupPlistPath))
+        // 模拟写入被中断的主文件
+        try Data("bplist00-interrupted".utf8).write(to: URL(fileURLWithPath: cache.tasksPlistPath))
+
+        let inventory = cache.retrieveTaskInventory(with: queue)
+
+        XCTAssertTrue(inventory.isComplete)
+        XCTAssertEqual(inventory.tasks.map { $0.url.absoluteString },
+                       [firstTask.url.absoluteString, secondTask.url.absoluteString])
+    }
+
+    func testUnreadableTaskListIsReportedAsIncomplete() throws {
+        let (_, cache, queue) = makeTask()
+        try Data("bplist00-interrupted".utf8).write(to: URL(fileURLWithPath: cache.tasksPlistPath))
+
+        let inventory = cache.retrieveTaskInventory(with: queue)
+
+        XCTAssertTrue(inventory.tasks.isEmpty)
+        XCTAssertFalse(inventory.isComplete)
+        XCTAssertTrue(cache.retrieveAllTasks(with: queue).isEmpty)
+    }
+
+    func testStoreTasksWritesReadableListAndSnapshot() throws {
+        let (task, cache, queue) = makeTask()
+        let backupPath = cache.tasksBackupPlistPath
+        let stored = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            FileManager.default.fileExists(atPath: backupPath)
+        }, object: nil)
+
+        cache.storeTasks([task])
+        wait(for: [stored], timeout: 5)
+
+        let inventory = cache.retrieveTaskInventory(with: queue)
+        XCTAssertTrue(inventory.isComplete)
+        XCTAssertEqual(inventory.tasks.map { $0.url.absoluteString }, [task.url.absoluteString])
+        try FileManager.default.removeItem(atPath: cache.tasksPlistPath)
+        try FileManager.default.moveItem(atPath: backupPath, toPath: cache.tasksPlistPath)
+        XCTAssertEqual(cache.retrieveAllTasks(with: queue).map { $0.url.absoluteString },
+                       [task.url.absoluteString])
+    }
+
+    func testManagerRestoresTasksFromSnapshotWhenTaskListIsDamaged() throws {
+        let identifier = "TiercelTests.\(UUID().uuidString)"
+        let root = (NSTemporaryDirectory() as NSString).appendingPathComponent(identifier)
+        let cache = Cache(identifier, downloadPath: root)
+        let url = URL(string: "https://example.com/persisted")!
+        let persisted = DownloadTask(url, cache: cache, operationQueue: DispatchQueue(label: "\(identifier).seed"))
+        persisted.mutableState.write { $0.status = .suspended }
+        try PropertyListEncoder().encode([persisted]).write(to: URL(fileURLWithPath: cache.tasksBackupPlistPath))
+        try Data("bplist00-interrupted".utf8).write(to: URL(fileURLWithPath: cache.tasksPlistPath))
+
+        let manager = SessionManager(identifier,
+                                     configuration: SessionConfiguration(),
+                                     cache: cache,
+                                     operationQueue: DispatchQueue(label: identifier))
+
+        XCTAssertNotNil(manager.fetchTask(url))
+    }
+
+    // MARK: - rename
+
+    func testRenameToOccupiedFileNameKeepsOldNameAndOtherFile() throws {
+        let (firstTask, cache, queue) = makeTask()
+        let secondTask = DownloadTask(URL(string: "https://example.com/another-file")!,
+                                      cache: cache,
+                                      operationQueue: queue)
+        let firstPath = firstTask.filePath
+        let secondPath = secondTask.filePath
+        try Data("first".utf8).write(to: URL(fileURLWithPath: firstPath))
+        try Data("second".utf8).write(to: URL(fileURLWithPath: secondPath))
+        let originalFileName = firstTask.fileName
+
+        XCTAssertThrowsError(try firstTask.update(newFileName: secondTask.fileName))
+
+        XCTAssertEqual(firstTask.fileName, originalFileName)
+        XCTAssertEqual(firstTask.filePath, firstPath)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: firstPath)), Data("first".utf8))
+
+        queue.sync {
+            firstTask.remove(completely: true, onMainQueue: false)
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstPath))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: secondPath)), Data("second".utf8))
+    }
+
+    func testRenameMovesCompletedFileAndPublishesNewName() throws {
+        let (task, cache, _) = makeTask()
+        let oldPath = task.filePath
+        try Data("completed".utf8).write(to: URL(fileURLWithPath: oldPath))
+
+        try task.update(newFileName: "renamed.bin")
+
+        XCTAssertEqual(task.fileName, "renamed.bin")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldPath))
+        XCTAssertTrue(cache.fileExists(fileName: "renamed.bin"))
+    }
+
 }

@@ -84,6 +84,8 @@ public class DownloadTask: Task<DownloadTask> {
         var shouldValidateFile: Bool = false
         var underlyingDownloadTask: URLSessionDownloadTask?
         var pendingAction: PendingAction?
+        /// didFinishDownloading 中保存文件失败的错误，由同一传输的 didComplete 消费
+        var fileStoreError: Error?
     }
     
     private var currentRequestObservation: NSKeyValueObservation?
@@ -287,11 +289,22 @@ extension DownloadTask {
                 self.completeWithLocalFile()
             }
         } else {
-            let underlyingDownloadTask: URLSessionDownloadTask
+            var restorableResumeData: Data?
             if let resumeData = mutableDownloadState.read({ $0.resumeData }),
-               let tmpFileName = resumeData.tmpFileName,
-               cache.retrieveTmpFile(tmpFileName) {
-                underlyingDownloadTask = session.downloadTask(withResumeData: resumeData.data)
+               let tmpFileName = resumeData.tmpFileName {
+                do {
+                    if try cache.retrieveTmpFile(tmpFileName) {
+                        restorableResumeData = resumeData.data
+                    }
+                } catch {
+                    // 备份的临时文件无法恢复：保留备份与 resumeData，报告可重试的错误，不发起新的传输
+                    failToStart(with: error)
+                    return
+                }
+            }
+            let underlyingDownloadTask: URLSessionDownloadTask
+            if let resumeData = restorableResumeData {
+                underlyingDownloadTask = session.downloadTask(withResumeData: resumeData)
             } else {
                 var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0)
                 if let headers = mutableState.read({ $0.headers }) {
@@ -349,21 +362,23 @@ extension DownloadTask {
     }
     
     
-    func update(_ newHeaders: [String: String]? = nil, newFileName: String? = nil) {
+    /// 更新 headers 和文件名
+    ///
+    /// 先重命名已下载的文件，成功后才发布新文件名；重命名失败时保留旧文件名并抛出错误，
+    /// 避免任务指向另一个任务的文件。
+    func update(_ newHeaders: [String: String]? = nil, newFileName: String? = nil) throws {
         let oldFileName = mutableState.write { state -> String? in
             state.headers = newHeaders
             if let newFileName = newFileName,
                 !newFileName.isEmpty,
                 state.fileName != newFileName {
-                let oldFileName = state.fileName
-                state.fileName = newFileName
-                return oldFileName
+                return state.fileName
             }
             return nil
         }
-        if let oldFileName = oldFileName, let newFileName = newFileName {
-            cache.updateFileName(oldFileName, to: newFileName)
-        }
+        guard let oldFileName = oldFileName, let newFileName = newFileName else { return }
+        try cache.updateFileName(oldFileName, to: newFileName)
+        mutableState.write { $0.fileName = newFileName }
     }
     
     private func validateFile() {
@@ -538,6 +553,16 @@ extension DownloadTask {
         finishDeterminingStatus()
     }
 
+    private func failToStart(with error: Error) {
+        mutableState.write {
+            $0.error = error
+            $0.status = .failed
+        }
+        delegate?.task(self, didChangeStatusTo: .failed)
+        executeControl()
+        finishDeterminingStatus()
+    }
+
     private func finishDeterminingStatus() {
         mutableState.read { $0.progressExecuter }?.execute(self)
         executeCompletion(false)
@@ -671,11 +696,14 @@ extension DownloadTask {
               let statusCode = (task.response as? HTTPURLResponse)?.statusCode,
               acceptableStatusCodes.contains(statusCode)
         else { return }
-        cache.storeFile(at: location, to: URL(fileURLWithPath: filePath))
-        if cache.fileExists(fileName: fileName) {
+        do {
+            try cache.storeFile(at: location, to: URL(fileURLWithPath: filePath))
+            mutableDownloadState.write { $0.fileStoreError = nil }
             clearResumeData()
+        } catch {
+            // 保存失败时不能在 didComplete 中报告成功，也不能覆盖目标位置已有的文件
+            mutableDownloadState.write { $0.fileStoreError = error }
         }
-        
     }
     
     private func completeWithLocalFile() {
@@ -693,7 +721,12 @@ extension DownloadTask {
         }
 
         let response = task.response as? HTTPURLResponse
-        mutableDownloadState.write { $0.response = response }
+        let fileStoreError = mutableDownloadState.write { state -> Error? in
+            state.response = response
+            let fileStoreError = state.fileStoreError
+            state.fileStoreError = nil
+            return fileStoreError
+        }
         
         let pendingAction = mutableDownloadState.read { $0.pendingAction }
         self.underlyingDownloadTask = nil
@@ -730,8 +763,16 @@ extension DownloadTask {
             let statusCode = response?.statusCode ?? -1
             let isAcceptable = acceptableStatusCodes.contains(statusCode)
             if isAcceptable {
-                clearResumeData()
-                succeeded(fromRunning: true)
+                if let fileStoreError = fileStoreError {
+                    // HTTP 成功但文件没有落盘：报告失败，而不是指向缺失或无关的文件
+                    determineStatus(with: fileStoreError, isRecoveryCallback: false)
+                } else if !cache.fileExists(fileName: fileName) {
+                    determineStatus(with: TiercelError.cacheError(reason: .fileDoesnotExist(path: filePath)),
+                                    isRecoveryCallback: false)
+                } else {
+                    clearResumeData()
+                    succeeded(fromRunning: true)
+                }
             } else {
                 determineStatus(withStatusCode: statusCode)
             }
