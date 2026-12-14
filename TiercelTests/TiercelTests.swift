@@ -588,4 +588,75 @@ class TiercelTests: XCTestCase {
         XCTAssertEqual(restoredTasks.first?.url.absoluteString, secondTask.url.absoluteString)
     }
 
+    // MARK: - checksum
+
+    private func makePatternData(count: Int) -> Data {
+        return Data((0..<count).map { UInt8($0 % 251) })
+    }
+
+    func testInMemoryHashesMatchKnownVectors() {
+        XCTAssertEqual("abc".tr.md5, "900150983cd24fb0d6963f7d28e17f72")
+        XCTAssertEqual("abc".tr.sha1, "a9993e364706816aba3e25717850c26c9cd0d89d")
+        XCTAssertEqual("abc".tr.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        XCTAssertEqual("abc".tr.sha512,
+                       "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+        XCTAssertEqual(Data().tr.md5, "d41d8cd98f00b204e9800998ecf8427e")
+        XCTAssertEqual(Data().tr.sha256, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    }
+
+    func testFileChecksumStreamsChunksForEveryAlgorithm() throws {
+        let url = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent(UUID().uuidString))
+        try makePatternData(count: 100_003).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        // 期望值由独立实现（Python hashlib）对同一字节序列计算得出
+        let expected: [(FileChecksumHelper.VerificationType, String)] = [
+            (.md5, "2e7df8ce2c03b3b052faa1e3bb809159"),
+            (.sha1, "6f0200be609eb1859ce568a4ba3ebe5b043d4a63"),
+            (.sha256, "635e9a7d2f64ce04a46b1503cbe287b8721795f215f4b8cf24b256908acaab1a"),
+            (.sha512, "bf6d83951dc81acea9c115306ac2f7179e94fb48765bdd4e0d1fdf13d4623a688a7d4a0141ca62cfdd13002e1cc8949a20ea410885fe6ffd43844830c49abee9")
+        ]
+
+        for (type, hash) in expected {
+            for chunkSize in [7, 4096, FileChecksumHelper.defaultChunkSize] {
+                XCTAssertEqual(try FileChecksumHelper.checksum(ofFileAt: url, type: type, chunkSize: chunkSize), hash)
+            }
+        }
+
+        let validation = expectation(description: "file validation")
+        FileChecksumHelper.validateFile(url.path,
+                                        code: "2E7DF8CE2C03B3B052FAA1E3BB809159",
+                                        type: .md5) { result in
+            if case .success(true) = result {
+                validation.fulfill()
+            }
+        }
+        wait(for: [validation], timeout: 5)
+    }
+
+    /// 校验 4 GiB 附近的大文件不会因 CC_LONG 溢出而崩溃。
+    /// 需要约 12 GiB 的读取量，默认跳过；设置环境变量 TIERCEL_LARGE_FILE_TESTS=1 后运行。
+    func testFileChecksumAroundFourGiB() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TIERCEL_LARGE_FILE_TESTS"] == "1",
+                          "Set TIERCEL_LARGE_FILE_TESTS=1 to hash sparse files around 4 GiB")
+        let fourGiB: UInt64 = 1 << 32
+        // 全零文件的 SHA-256，期望值由 Python hashlib 独立计算
+        let expected: [(UInt64, String)] = [
+            (fourGiB - 1, "318eea1453f3a536e42d9637db593982c5c297220b2019bd4b7ad08e88d91e4b"),
+            (fourGiB, "8479e43911dc45e89f934fe48d01297e16f51d17aa561d4d1c216b1ae0fcddca"),
+            (fourGiB + 1, "fbb82f7b353676bb562eb82157fcf0ea42c36492ca13ee56dbf82c08b6802c5c")
+        ]
+
+        for (size, hash) in expected {
+            let path = (NSTemporaryDirectory() as NSString).appendingPathComponent(UUID().uuidString)
+            XCTAssertTrue(FileManager.default.createFile(atPath: path, contents: nil))
+            defer { try? FileManager.default.removeItem(atPath: path) }
+            let handle = try XCTUnwrap(FileHandle(forWritingAtPath: path))
+            handle.truncateFile(atOffset: size)
+            handle.closeFile()
+
+            XCTAssertEqual(try FileChecksumHelper.checksum(ofFileAt: URL(fileURLWithPath: path), type: .sha256), hash)
+        }
+    }
+
 }
