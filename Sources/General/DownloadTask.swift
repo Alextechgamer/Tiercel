@@ -84,6 +84,8 @@ public class DownloadTask: Task<DownloadTask> {
         var shouldValidateFile: Bool = false
         var underlyingDownloadTask: URLSessionDownloadTask?
         var pendingAction: PendingAction?
+        /// didFinishDownloading 中保存文件失败的错误，由同一传输的 didComplete 消费
+        var fileStoreError: Error?
     }
     
     private var currentRequestObservation: NSKeyValueObservation?
@@ -671,11 +673,14 @@ extension DownloadTask {
               let statusCode = (task.response as? HTTPURLResponse)?.statusCode,
               acceptableStatusCodes.contains(statusCode)
         else { return }
-        cache.storeFile(at: location, to: URL(fileURLWithPath: filePath))
-        if cache.fileExists(fileName: fileName) {
+        do {
+            try cache.storeFile(at: location, to: URL(fileURLWithPath: filePath))
+            mutableDownloadState.write { $0.fileStoreError = nil }
             clearResumeData()
+        } catch {
+            // 保存失败时不能在 didComplete 中报告成功，也不能覆盖目标位置已有的文件
+            mutableDownloadState.write { $0.fileStoreError = error }
         }
-        
     }
     
     private func completeWithLocalFile() {
@@ -693,7 +698,12 @@ extension DownloadTask {
         }
 
         let response = task.response as? HTTPURLResponse
-        mutableDownloadState.write { $0.response = response }
+        let fileStoreError = mutableDownloadState.write { state -> Error? in
+            state.response = response
+            let fileStoreError = state.fileStoreError
+            state.fileStoreError = nil
+            return fileStoreError
+        }
         
         let pendingAction = mutableDownloadState.read { $0.pendingAction }
         self.underlyingDownloadTask = nil
@@ -730,8 +740,16 @@ extension DownloadTask {
             let statusCode = response?.statusCode ?? -1
             let isAcceptable = acceptableStatusCodes.contains(statusCode)
             if isAcceptable {
-                clearResumeData()
-                succeeded(fromRunning: true)
+                if let fileStoreError = fileStoreError {
+                    // HTTP 成功但文件没有落盘：报告失败，而不是指向缺失或无关的文件
+                    determineStatus(with: fileStoreError, isRecoveryCallback: false)
+                } else if !cache.fileExists(fileName: fileName) {
+                    determineStatus(with: TiercelError.cacheError(reason: .fileDoesnotExist(path: filePath)),
+                                    isRecoveryCallback: false)
+                } else {
+                    clearResumeData()
+                    succeeded(fromRunning: true)
+                }
             } else {
                 determineStatus(withStatusCode: statusCode)
             }

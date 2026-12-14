@@ -659,4 +659,52 @@ class TiercelTests: XCTestCase {
         }
     }
 
+    // MARK: - file persistence
+
+    func testFailedFileStoreReportsFailureAndKeepsExistingFile() throws {
+        let (task, cache, queue) = makeTask()
+        let sessionTask = NilRequestDownloadTask()
+        var successCount = 0
+        var failureCount = 0
+        task.success(onMainQueue: false) { _ in successCount += 1 }
+        task.failure(onMainQueue: false) { _ in failureCount += 1 }
+
+        queue.sync {
+            task.restoreRunningStatus(with: sessionTask)
+        }
+        // 传输开始后，目标位置被另一个文件占用
+        let existingPath = try XCTUnwrap(cache.filePath(fileName: task.fileName))
+        try Data("existing".utf8).write(to: URL(fileURLWithPath: existingPath))
+        let location = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent(UUID().uuidString))
+        try Data("downloaded".utf8).write(to: location)
+        defer { try? FileManager.default.removeItem(at: location) }
+
+        queue.sync {
+            task.didFinishDownloading(task: sessionTask, to: location)
+            task.didComplete(task: sessionTask, error: nil)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: existingPath)), Data("existing".utf8))
+        XCTAssertEqual(task.status, .failed)
+        XCTAssertNotNil(task.error)
+        XCTAssertEqual(successCount, 0)
+        XCTAssertEqual(failureCount, 1)
+    }
+
+    func testSuccessfulResponseWithoutStoredFileFails() {
+        let (task, _, queue) = makeTask()
+        let sessionTask = NilRequestDownloadTask()
+        var successCount = 0
+
+        task.success(onMainQueue: false) { _ in successCount += 1 }
+        queue.sync {
+            task.restoreRunningStatus(with: sessionTask)
+            task.didComplete(task: sessionTask, error: nil)
+        }
+
+        XCTAssertEqual(task.status, .failed)
+        XCTAssertEqual(successCount, 0)
+    }
+
 }

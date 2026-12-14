@@ -298,16 +298,21 @@ extension Cache {
         }
     }
     
-    func storeFile(at srcURL: URL, to dstURL: URL) {
-        syncIO {
-            do {
+    /// 把下载完成的文件移动到目标位置
+    ///
+    /// 目标位置已存在文件时移动会失败，已有文件保持不变；失败会抛出给调用方，
+    /// 调用方据此决定任务不能被视为成功。
+    func storeFile(at srcURL: URL, to dstURL: URL) throws {
+        do {
+            try syncIO {
                 try fileManager.moveItem(at: srcURL, to: dstURL)
-            } catch {
-                self.logger?.log(.error(TiercelError.cacheError(reason: .cannotMoveItem(atPath: srcURL.absoluteString,
-                                                                                        toPath: dstURL.absoluteString,
-                                                                                        error: error)),
-                                        message: "store file failed"))
             }
+        } catch {
+            let storeError = TiercelError.cacheError(reason: .cannotMoveItem(atPath: srcURL.absoluteString,
+                                                                             toPath: dstURL.absoluteString,
+                                                                             error: error))
+            logger?.log(.error(storeError, message: "store file failed"))
+            throw storeError
         }
     }
     
