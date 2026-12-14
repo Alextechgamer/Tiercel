@@ -289,11 +289,22 @@ extension DownloadTask {
                 self.completeWithLocalFile()
             }
         } else {
-            let underlyingDownloadTask: URLSessionDownloadTask
+            var restorableResumeData: Data?
             if let resumeData = mutableDownloadState.read({ $0.resumeData }),
-               let tmpFileName = resumeData.tmpFileName,
-               cache.retrieveTmpFile(tmpFileName) {
-                underlyingDownloadTask = session.downloadTask(withResumeData: resumeData.data)
+               let tmpFileName = resumeData.tmpFileName {
+                do {
+                    if try cache.retrieveTmpFile(tmpFileName) {
+                        restorableResumeData = resumeData.data
+                    }
+                } catch {
+                    // 备份的临时文件无法恢复：保留备份与 resumeData，报告可重试的错误，不发起新的传输
+                    failToStart(with: error)
+                    return
+                }
+            }
+            let underlyingDownloadTask: URLSessionDownloadTask
+            if let resumeData = restorableResumeData {
+                underlyingDownloadTask = session.downloadTask(withResumeData: resumeData)
             } else {
                 var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0)
                 if let headers = mutableState.read({ $0.headers }) {
@@ -537,6 +548,16 @@ extension DownloadTask {
             $0.status = .failed
         }
         delegate?.task(self, didChangeStatusTo: .failed)
+        finishDeterminingStatus()
+    }
+
+    private func failToStart(with error: Error) {
+        mutableState.write {
+            $0.error = error
+            $0.status = .failed
+        }
+        delegate?.task(self, didChangeStatusTo: .failed)
+        executeControl()
         finishDeterminingStatus()
     }
 

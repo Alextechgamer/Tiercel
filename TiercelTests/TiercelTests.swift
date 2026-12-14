@@ -757,4 +757,76 @@ class TiercelTests: XCTestCase {
         XCTAssertEqual(manager.tasks.map { $0.url }, [firstURL, secondURL])
     }
 
+    // MARK: - resume data restore
+
+    func testFailedBackupRestoreReportsRetryableErrorWithoutStartingTransfer() throws {
+        let (task, cache, queue) = makeTask()
+        let sessionTask = URLSession.shared.downloadTask(with: task.url)
+        let fileManager = FileManager.default
+        let tmpFileName = "TiercelTests-\(UUID().uuidString).tmp"
+        let resumeDictionary: [String: Any] = [
+            "NSURLSessionResumeInfoVersion": 2,
+            "NSURLSessionResumeInfoTempFileName": tmpFileName
+        ]
+        let resumeData = try PropertyListSerialization.data(fromPropertyList: resumeDictionary,
+                                                            format: .xml,
+                                                            options: 0)
+        let originPath = (NSTemporaryDirectory() as NSString).appendingPathComponent(tmpFileName)
+        let backupPath = (cache.downloadTmpPath as NSString).appendingPathComponent(tmpFileName)
+        try Data("partial".utf8).write(to: URL(fileURLWithPath: originPath))
+        defer {
+            try? fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cache.downloadTmpPath)
+            try? fileManager.removeItem(atPath: originPath)
+            try? fileManager.removeItem(atPath: backupPath)
+        }
+        var failureCount = 0
+        var startHandlerCount = 0
+        task.failure(onMainQueue: false) { _ in failureCount += 1 }
+
+        // 传输中断，resumeData 指向的临时文件被备份
+        let interruption = NSError(domain: NSURLErrorDomain,
+                                   code: NSURLErrorNetworkConnectionLost,
+                                   userInfo: [NSURLSessionDownloadTaskResumeData: resumeData])
+        queue.sync {
+            task.restoreRunningStatus(with: sessionTask)
+            task.didComplete(task: sessionTask, error: interruption)
+        }
+        XCTAssertEqual(task.resumeDataTmpFileName, tmpFileName)
+        XCTAssertTrue(fileManager.fileExists(atPath: backupPath))
+        XCTAssertEqual(failureCount, 1)
+
+        // 只留下备份，并让备份无法移回系统临时目录
+        try fileManager.removeItem(atPath: originPath)
+        try fileManager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: cache.downloadTmpPath)
+        try XCTSkipIf(fileManager.isWritableFile(atPath: cache.downloadTmpPath),
+                      "Directory permissions are not enforced for this user")
+
+        queue.sync {
+            task.mutableState.write {
+                $0.controlExecuter = Executer<DownloadTask>(onMainQueue: false) { _ in startHandlerCount += 1 }
+            }
+            task.start(using: URLSession.shared, immediately: true)
+        }
+
+        XCTAssertEqual(task.status, .failed)
+        XCTAssertTrue(task.error is TiercelError)
+        XCTAssertNil(task.activeSessionTask)
+        XCTAssertEqual(startHandlerCount, 1)
+        XCTAssertEqual(failureCount, 2)
+        XCTAssertEqual(task.resumeDataTmpFileName, tmpFileName)
+        XCTAssertTrue(fileManager.fileExists(atPath: backupPath))
+
+        // 恢复权限后，保留的数据可以再次用于续传
+        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cache.downloadTmpPath)
+        XCTAssertTrue(try cache.retrieveTmpFile(tmpFileName))
+        XCTAssertTrue(fileManager.fileExists(atPath: originPath))
+    }
+
+    func testRetrieveTmpFileWithoutAnyCopyReturnsFalse() throws {
+        let (_, cache, _) = makeTask()
+
+        XCTAssertFalse(try cache.retrieveTmpFile("TiercelTests-\(UUID().uuidString).tmp"))
+        XCTAssertFalse(try cache.retrieveTmpFile(""))
+    }
+
 }

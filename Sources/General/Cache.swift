@@ -243,8 +243,12 @@ extension Cache {
         }
     }
     
-    func retrieveTmpFile(_ tmpFileName: String) -> Bool {
-        return syncIO {
+    /// 把备份的临时文件恢复到系统临时目录，供 resumeData 续传使用
+    ///
+    /// - Returns: 系统临时目录中存在可用的临时文件时返回 true；备份和原文件都不存在时返回 false
+    /// - Throws: 备份存在但无法移动到系统临时目录时抛出，此时备份保持原样，可稍后重试
+    func retrieveTmpFile(_ tmpFileName: String) throws -> Bool {
+        return try syncIO {
             guard !tmpFileName.isEmpty else { return false }
             let backupFilePath = (downloadTmpPath as NSString).appendingPathComponent(tmpFileName)
             let originFilePath = (NSTemporaryDirectory() as NSString).appendingPathComponent(tmpFileName)
@@ -253,26 +257,34 @@ extension Cache {
             guard backupFileExists || originFileExists else { return false }
             
             if originFileExists {
-                do {
-                    try fileManager.removeItem(atPath: backupFilePath)
-                } catch {
-                    logger?.log(.error(TiercelError.cacheError(reason: .cannotRemoveItem(path: backupFilePath,
-                                                                                         error: error)),
-                                       message: "retrieve tmpFile failed"))
+                if backupFileExists {
+                    do {
+                        try fileManager.removeItem(atPath: backupFilePath)
+                    } catch {
+                        logger?.log(.error(TiercelError.cacheError(reason: .cannotRemoveItem(path: backupFilePath,
+                                                                                             error: error)),
+                                           message: "retrieve tmpFile failed"))
+                    }
                 }
-            } else {
-                do {
-                    try fileManager.moveItem(atPath: backupFilePath, toPath: originFilePath)
-                } catch {
-                    logger?.log(.error(TiercelError.cacheError(reason: .cannotMoveItem(atPath: backupFilePath,
-                                                                                       toPath: originFilePath,
-                                                                                       error: error)),
-                                       message: "retrieve tmpFile failed"))
-                }
+                return true
+            }
+            
+            do {
+                try fileManager.moveItem(atPath: backupFilePath, toPath: originFilePath)
+            } catch {
+                let retrieveError = TiercelError.cacheError(reason: .cannotMoveItem(atPath: backupFilePath,
+                                                                                    toPath: originFilePath,
+                                                                                    error: error))
+                logger?.log(.error(retrieveError, message: "retrieve tmpFile failed"))
+                throw retrieveError
+            }
+            guard fileManager.fileExists(atPath: originFilePath) else {
+                let retrieveError = TiercelError.cacheError(reason: .fileDoesnotExist(path: originFilePath))
+                logger?.log(.error(retrieveError, message: "retrieve tmpFile failed"))
+                throw retrieveError
             }
             return true
         }
-        
     }
     
     
