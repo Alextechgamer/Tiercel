@@ -244,6 +244,18 @@ public class SessionManager {
         invalidate()
     }
     
+    /// 在 operationQueue 上同步执行 work
+    ///
+    /// 用户回调（onMainQueue 为 false，或在主线程上调用时 onMainQueue 为 true）可能在 operationQueue 上
+    /// 同步执行，回调里再次调用 download / multiDownload / moveTask / tasksSort 时，
+    /// 对同一个串行队列再次 sync 会死锁或崩溃。已在 operationQueue 上时直接执行。
+    private func syncOnOperationQueue<T>(_ work: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: operationQueueKey) == operationQueueID {
+            return try work()
+        }
+        return try operationQueue.sync(execute: work)
+    }
+    
     private func invalidate() {
         if DispatchQueue.getSpecific(key: operationQueueKey) == operationQueueID {
             invalidateOnOperationQueue()
@@ -308,7 +320,8 @@ extension SessionManager {
         do {
             let validURL = try url.asURL()
             var task: DownloadTask!
-            operationQueue.sync {
+            // handler 可能在 operationQueue 上同步执行并再次调用 download，必须可重入
+            syncOnOperationQueue {
                 task = fetchTask(validURL)
                 if let task = task {
                     task.update(headers, newFileName: fileName)
@@ -361,7 +374,8 @@ extension SessionManager {
         var urlSet = Set<URL>()
         var uniqueTasks = [DownloadTask]()
         
-        operationQueue.sync {
+        // handler 在 operationQueue 上同步执行，其中可能再次发起下载，必须可重入
+        syncOnOperationQueue {
             for (index, url) in urls.enumerated() {
                 guard let validURL = try? url.asURL() else {
                     log(.error(TiercelError.invalidURL(url: url), message: "create dowloadTask failed"))
@@ -562,7 +576,7 @@ extension SessionManager {
     }
     
     public func moveTask(at sourceIndex: Int, to destinationIndex: Int) {
-        operationQueue.sync {
+        syncOnOperationQueue {
             let didMove = mutableState.write { state -> Bool in
                 let indices = state.tasks.indices
                 guard indices ~= sourceIndex && indices ~= destinationIndex else { return false }
@@ -658,12 +672,8 @@ extension SessionManager {
     }
     
     public func tasksSort(by areInIncreasingOrder: (DownloadTask, DownloadTask) throws -> Bool) rethrows {
-        if DispatchQueue.getSpecific(key: operationQueueKey) == operationQueueID {
+        try syncOnOperationQueue {
             try sortTasks(by: areInIncreasingOrder)
-        } else {
-            try operationQueue.sync {
-                try sortTasks(by: areInIncreasingOrder)
-            }
         }
     }
 

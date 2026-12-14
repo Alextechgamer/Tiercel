@@ -707,4 +707,54 @@ class TiercelTests: XCTestCase {
         XCTAssertEqual(successCount, 0)
     }
 
+    // MARK: - reentrancy
+
+    func testDownloadFromInlineMultiDownloadHandlerDoesNotDeadlock() throws {
+        let manager = makeManager()
+        let firstURL = URL(string: "https://example.com/first.bin")!
+        let secondURL = URL(string: "https://example.com/second.bin")!
+        // 预置已完成的文件，任务直接走本地文件路径，不会发起真实网络请求
+        for url in [firstURL, secondURL] {
+            let path = try XCTUnwrap(manager.cache.filePath(url: url))
+            try Data("completed".utf8).write(to: URL(fileURLWithPath: path))
+        }
+        var multiDownloadHandlerCount = 0
+        var downloadHandlerCount = 0
+        var nestedTask: DownloadTask?
+
+        let tasks = manager.multiDownload([firstURL], onMainQueue: false) { manager in
+            multiDownloadHandlerCount += 1
+            nestedTask = manager.download(secondURL, onMainQueue: false) { _ in
+                downloadHandlerCount += 1
+            }
+        }
+        manager.operationQueue.sync {}
+
+        XCTAssertEqual(tasks.count, 1)
+        XCTAssertEqual(nestedTask?.url, secondURL)
+        XCTAssertEqual(multiDownloadHandlerCount, 1)
+        XCTAssertEqual(downloadHandlerCount, 1)
+    }
+
+    func testMoveTaskAndSortFromInlineHandlerDoNotDeadlock() throws {
+        let manager = makeManager()
+        let firstURL = URL(string: "https://example.com/a.bin")!
+        let secondURL = URL(string: "https://example.com/b.bin")!
+        for url in [firstURL, secondURL] {
+            let path = try XCTUnwrap(manager.cache.filePath(url: url))
+            try Data("completed".utf8).write(to: URL(fileURLWithPath: path))
+        }
+        var handlerCount = 0
+
+        manager.multiDownload([firstURL, secondURL], onMainQueue: false) { manager in
+            handlerCount += 1
+            manager.moveTask(at: 0, to: 1)
+            manager.tasksSort { $0.url.absoluteString < $1.url.absoluteString }
+        }
+        manager.operationQueue.sync {}
+
+        XCTAssertEqual(handlerCount, 1)
+        XCTAssertEqual(manager.tasks.map { $0.url }, [firstURL, secondURL])
+    }
+
 }
